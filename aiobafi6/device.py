@@ -14,7 +14,7 @@ import time
 import typing as t
 
 from google.protobuf import json_format
-from google.protobuf.message import Message
+from google.protobuf.message import DecodeError, Message
 
 from . import wireutils
 from .const import (
@@ -150,9 +150,9 @@ class Device:
     def __init__(
         self,
         service: Service,
-        query_interval_seconds: int = 60,
+        query_interval_seconds: float = 60,
         ignore_volatile_props: bool = True,
-        delay_between_connects_seconds: int = DELAY_BETWEEN_CONNECTS_SECONDS,
+        delay_between_connects_seconds: float = DELAY_BETWEEN_CONNECTS_SECONDS,
     ):
         if len(service.ip_addresses) == 0 or service.port == 0:
             raise ValueError(
@@ -393,24 +393,45 @@ class Device:
             self._query_timer = None
         self._transport = None
         self._protocol = None
+        if self.available and self._run_fut is not None and not self._run_fut.done():
+            _LOGGER.debug("%s: Marking device as unavailable.", self.name)
+            self._available_fut = self._loop.create_future()
+            self._dispatch_callbacks()
         self._sched_connect_or_reset()
 
     def _process_message(self, data: bytes) -> None:
         root = aiobafi6_pb2.Root()  # pylint: disable=no-member
-        root.ParseFromString(data)
+        try:
+            root.ParseFromString(data)
+        except DecodeError as err:
+            _LOGGER.error("%s: Failed to decode protobuf message: %s", self.name, err)
+            if self._transport is not None:
+                self._transport.abort()
+            return
         _LOGGER.debug("%s: Received message: %s", self.name, root)
         # Discard unknown fields because `MergeFrom` treats them as repeated.
         root.DiscardUnknownFields()  # type: ignore
         previous = self.properties_proto
         for prop in root.root2.query_result.properties:
             self._properties.MergeFrom(prop)
-        if not self.available:
+        was_available = self.available
+        if not was_available:
             self._maybe_set_available()
+        elif self._service.uuid is not None and self._service.uuid != self.dns_sd_uuid:
+            _LOGGER.error(
+                "%s: Device UUID (%s) does not match service UUID (%s): stopping.",
+                self.name,
+                self.dns_sd_uuid,
+                self._service.uuid,
+            )
+            if self._run_fut is not None and not self._run_fut.done():
+                self._run_fut.set_exception(DeviceUUIDMismatchError)
+            return
         current = self.properties_proto
         if self._ignore_volatile_props:
             _clear_volatile_props(previous)
             _clear_volatile_props(current)
-        if self.available and current != previous:
+        if self.available and (not was_available or current != previous):
             self._dispatch_callbacks()
 
     def _maybe_set_available(self):
@@ -493,12 +514,13 @@ class Device:
         # Propagate run exception or cancellation to the available future, then reset it
         # to set the device as unavailable.
         assert self._run_fut
-        if self._run_fut.cancelled():
-            self._available_fut.cancel()
-        else:
-            run_exc = self._run_fut.exception()
-            if run_exc is not None:
-                self._available_fut.set_exception(run_exc)
+        if not self._available_fut.done():
+            if self._run_fut.cancelled():
+                self._available_fut.cancel()
+            else:
+                run_exc = self._run_fut.exception()
+                if run_exc is not None:
+                    self._available_fut.set_exception(run_exc)
         self._available_fut = self._loop.create_future()
         # Dispatch client callbacks, since some clients may observe the `available`
         # property through a callback.

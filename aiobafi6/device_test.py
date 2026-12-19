@@ -255,3 +255,123 @@ async def test_tcp_keepalive_configured_on_connect():
             writer.close()
         server.close()
         await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_disconnect_and_reconnect_updates_availability_and_callbacks():
+    """Verify availability flips False on drop and True on reconnect even if props unchanged."""
+    connections: list[asyncio.StreamWriter] = []
+    conn_count = 0
+    second_conn_ready = asyncio.Event()
+
+    async def handle_client(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        nonlocal conn_count
+        conn_count += 1
+        current = conn_count
+        connections.append(writer)
+        data = await reader.read(1024)
+        if not data:
+            return
+        # Return identical steady-state properties (only volatile rpm differs)
+        writer.write(_make_full_properties_frame(speed=2, rpm=100 + current))
+        await writer.drain()
+        if current == 2:
+            second_conn_ready.set()
+        try:
+            await reader.read(1024)
+        except asyncio.CancelledError:
+            pass
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    dev = Device(
+        Service(("127.0.0.1",), port),
+        query_interval_seconds=0,
+        ignore_volatile_props=True,
+        delay_between_connects_seconds=0.05,
+    )
+    availability_transitions: list[bool] = []
+    unavailable_evt = asyncio.Event()
+    reconnected_evt = asyncio.Event()
+
+    def on_update(device: Device) -> None:
+        availability_transitions.append(device.available)
+        if not device.available:
+            unavailable_evt.set()
+        elif unavailable_evt.is_set():
+            reconnected_evt.set()
+
+    dev.add_callback(on_update)
+    run_fut = dev.async_run()
+    try:
+        await asyncio.wait_for(dev.async_wait_available(), timeout=2.0)
+        assert dev.available is True
+        assert availability_transitions == [True]
+
+        # Drop first connection from server side.
+        connections[0].close()
+        await connections[0].wait_closed()
+
+        await asyncio.wait_for(unavailable_evt.wait(), timeout=2.0)
+        await asyncio.wait_for(second_conn_ready.wait(), timeout=2.0)
+        await asyncio.wait_for(reconnected_evt.wait(), timeout=2.0)
+        assert dev.available is True
+        assert availability_transitions == [True, False, True]
+    finally:
+        run_fut.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run_fut
+        for writer in connections:
+            writer.close()
+        server.close()
+        await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_corrupt_protobuf_frame_aborts_and_recovers():
+    """Verify malformed protobuf bytes abort transport cleanly without unhandled DecodeError."""
+    conn_count = 0
+    writers: list[asyncio.StreamWriter] = []
+
+    async def handle_client(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        nonlocal conn_count
+        conn_count += 1
+        current = conn_count
+        writers.append(writer)
+        await reader.read(1024)
+        if current == 1:
+            writer.write(b"\xc0\xff\xff\xff\xff\x00\xc0")
+            await writer.drain()
+        else:
+            writer.write(_make_full_properties_frame(speed=3))
+            await writer.drain()
+        try:
+            await reader.read(1024)
+        except asyncio.CancelledError:
+            pass
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    dev = Device(
+        Service(("127.0.0.1",), port),
+        query_interval_seconds=0,
+        delay_between_connects_seconds=0.05,
+    )
+    run_fut = dev.async_run()
+    try:
+        await asyncio.wait_for(dev.async_wait_available(), timeout=2.0)
+        assert dev.available is True
+        assert dev.speed == 3
+        assert conn_count == 2
+    finally:
+        run_fut.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run_fut
+        for writer in writers:
+            writer.close()
+        server.close()
+        await server.wait_closed()
