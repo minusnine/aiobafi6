@@ -209,6 +209,22 @@ def _make_full_properties_frame(
     return wireutils.serialize(root)
 
 
+def _parse_frames(data: bytes) -> list[aiobafi6_pb2.Root]:
+    frames: list[aiobafi6_pb2.Root] = []
+    buf = bytearray(data)
+    while len(buf) > 1:
+        assert buf[0] == 0xC0
+        end = buf.find(0xC0, 1)
+        if end == -1:
+            break
+        raw = wireutils.remove_emulation_prevention(buf[1:end])
+        msg = aiobafi6_pb2.Root()  # pylint: disable=no-member
+        msg.ParseFromString(raw)
+        frames.append(msg)
+        buf = buf[end + 1 :]
+    return frames
+
+
 @pytest.mark.asyncio
 async def test_tcp_keepalive_configured_on_connect():
     connected_evt = asyncio.Event()
@@ -367,6 +383,130 @@ async def test_corrupt_protobuf_frame_aborts_and_recovers():
         assert dev.available is True
         assert dev.speed == 3
         assert conn_count == 2
+    finally:
+        run_fut.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run_fut
+        for writer in writers:
+            writer.close()
+        server.close()
+        await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_query_timeout_aborts_silent_connection_and_reconnects():
+    """Simulate a half-open socket that stops answering queries and ensure recovery."""
+    conn_count = 0
+    reconnected_evt = asyncio.Event()
+    writers: list[asyncio.StreamWriter] = []
+
+    async def handle_client(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        nonlocal conn_count
+        conn_count += 1
+        current = conn_count
+        writers.append(writer)
+        first_query = await reader.read(1024)
+        if not first_query:
+            return
+        writer.write(_make_full_properties_frame(speed=current))
+        await writer.drain()
+        if current >= 2:
+            reconnected_evt.set()
+        while True:
+            chunk = await reader.read(1024)
+            if not chunk:
+                break
+            if current >= 2:
+                writer.write(_make_full_properties_frame(speed=current))
+                await writer.drain()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    dev = Device(
+        Service(("127.0.0.1",), port),
+        query_interval_seconds=0.05,
+        query_timeout_seconds=0.05,
+        delay_between_connects_seconds=0.05,
+    )
+    run_fut = dev.async_run()
+    try:
+        await asyncio.wait_for(dev.async_wait_available(), timeout=2.0)
+        assert dev.speed == 1
+        await asyncio.wait_for(reconnected_evt.wait(), timeout=2.0)
+        for _ in range(20):
+            if dev.available and dev.speed == 2:
+                break
+            await asyncio.sleep(0.02)
+        assert dev.available is True
+        assert dev.speed == 2
+        assert conn_count >= 2
+    finally:
+        run_fut.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run_fut
+        for writer in writers:
+            writer.close()
+        server.close()
+        await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_commit_triggers_verification_query_and_recovers_dead_socket():
+    """Verify a commit during a long query interval detects a dead connection promptly."""
+    conn_count = 0
+    reconnected_with_speed = asyncio.Event()
+    received_commits: list[int] = []
+    writers: list[asyncio.StreamWriter] = []
+
+    async def handle_client(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        nonlocal conn_count
+        conn_count += 1
+        current = conn_count
+        writers.append(writer)
+        data = await reader.read(1024)
+        if not data:
+            return
+        for frame in _parse_frames(data):
+            if frame.root2.HasField("commit"):
+                received_commits.append(frame.root2.commit.properties.speed)
+        writer.write(_make_full_properties_frame(speed=2))
+        await writer.drain()
+        if current == 1:
+            while await reader.read(1024):
+                pass
+        else:
+            reconnected_with_speed.set()
+            while True:
+                more = await reader.read(1024)
+                if not more:
+                    break
+                for frame in _parse_frames(more):
+                    if frame.root2.HasField("commit"):
+                        received_commits.append(frame.root2.commit.properties.speed)
+                writer.write(_make_full_properties_frame(speed=5))
+                await writer.drain()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    dev = Device(
+        Service(("127.0.0.1",), port),
+        query_interval_seconds=300,
+        query_timeout_seconds=0.06,
+        delay_between_connects_seconds=0.05,
+    )
+    run_fut = dev.async_run()
+    try:
+        await asyncio.wait_for(dev.async_wait_available(), timeout=2.0)
+        # Issue commit on dead socket -> verification query times out -> aborts & reconnects.
+        dev.speed = 5
+        await asyncio.wait_for(reconnected_with_speed.wait(), timeout=2.0)
+        await asyncio.wait_for(dev.async_wait_available(), timeout=2.0)
+        assert conn_count >= 2
+        assert dev.available is True
     finally:
         run_fut.cancel()
         with pytest.raises(asyncio.CancelledError):

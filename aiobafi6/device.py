@@ -18,8 +18,10 @@ from google.protobuf.message import DecodeError, Message
 
 from . import wireutils
 from .const import (
+    COMMIT_VERIFY_DELAY_SECONDS,
     DELAY_BETWEEN_CONNECTS_SECONDS,
     OCCUPANCY_MIN_API_VERSION,
+    QUERY_TIMEOUT_SECONDS,
     TCP_KEEPALIVE_COUNT,
     TCP_KEEPALIVE_IDLE_SECONDS,
     TCP_KEEPALIVE_INTERVAL_SECONDS,
@@ -147,12 +149,14 @@ class Device:
     False. These properties are still queried and available to read from the device.
     """
 
-    def __init__(
+    def __init__(  # pylint: disable=too-many-arguments
         self,
         service: Service,
         query_interval_seconds: float = 60,
         ignore_volatile_props: bool = True,
         delay_between_connects_seconds: float = DELAY_BETWEEN_CONNECTS_SECONDS,
+        *,
+        query_timeout_seconds: float = QUERY_TIMEOUT_SECONDS,
     ):
         if len(service.ip_addresses) == 0 or service.port == 0:
             raise ValueError(
@@ -162,6 +166,7 @@ class Device:
         self._service = copy.deepcopy(service)
         self._query_interval_seconds = query_interval_seconds
         self._ignore_volatile_props = ignore_volatile_props
+        self._query_timeout_seconds = query_timeout_seconds
 
         # Permanent Properties protobuf into which query results are merged.
         self._properties = aiobafi6_pb2.Properties()  # pylint: disable=no-member
@@ -183,6 +188,8 @@ class Device:
         self._transport: t.Optional[asyncio.Transport] = None
         self._protocol: t.Optional[Protocol] = None
         self._query_timer: t.Optional[asyncio.TimerHandle] = None
+        self._query_timeout_timer: t.Optional[asyncio.TimerHandle] = None
+        self._commit_verify_timer: t.Optional[asyncio.TimerHandle] = None
 
         # Availability.
         self._available_fut: asyncio.Future = self._loop.create_future()
@@ -311,12 +318,48 @@ class Device:
                 prop,
             )
             return
+        self._write_commit(prop)
+
+    def _write_commit(self, prop: aiobafi6_pb2.Properties) -> None:
+        """Serialize and write a property commit to the active transport."""
+        assert self._transport is not None
         root = aiobafi6_pb2.Root()  # pylint: disable=no-member
         root.root2.commit.properties.CopyFrom(prop)
         _LOGGER.debug("%s: Sending commit:\n%s", self.name, root)
         self._transport.write(wireutils.serialize(root))
+        if (
+            self._query_timeout_seconds > 0
+            and self._query_timeout_timer is None
+            and self._commit_verify_timer is None
+        ):
+            verify_delay = min(COMMIT_VERIFY_DELAY_SECONDS, self._query_timeout_seconds)
+            self._commit_verify_timer = self._loop.call_later(
+                verify_delay, self._verify_after_commit
+            )
+
+    def _verify_after_commit(self) -> None:
+        """Send a query if a commit produced no response within the verify window."""
+        self._commit_verify_timer = None
+        if self._transport is None or self._query_timeout_timer is not None:
+            return
+        if self._query_timer is not None:
+            self._query_timer.cancel()
+            self._query_timer = None
+        self._query()
 
     # Connection and query machinery
+
+    def _cancel_active_timers(self) -> None:
+        """Cancel periodic query, query timeout, and commit verification timers."""
+        if self._query_timer is not None:
+            self._query_timer.cancel()
+            self._query_timer = None
+        if self._query_timeout_timer is not None:
+            self._query_timeout_timer.cancel()
+            self._query_timeout_timer = None
+        if self._commit_verify_timer is not None:
+            self._commit_verify_timer.cancel()
+            self._commit_verify_timer = None
 
     def _sched_connect_or_reset(self):
         """Schedule a `_connect` invocation or reset the device to be run again.
@@ -328,6 +371,8 @@ class Device:
         assert self._connect_timer is None
         assert self._connect_task is None
         assert self._query_timer is None
+        assert self._query_timeout_timer is None
+        assert self._commit_verify_timer is None
         assert self._transport is None
         assert self._protocol is None
         assert self._run_fut
@@ -388,9 +433,7 @@ class Device:
 
     def _handle_connection_lost(self, exc: t.Optional[Exception]) -> None:
         _LOGGER.debug("%s: Connection lost: %s", self.name, exc)
-        if self._query_timer is not None:
-            self._query_timer.cancel()
-            self._query_timer = None
+        self._cancel_active_timers()
         self._transport = None
         self._protocol = None
         if self.available and self._run_fut is not None and not self._run_fut.done():
@@ -408,6 +451,12 @@ class Device:
             if self._transport is not None:
                 self._transport.abort()
             return
+        if self._query_timeout_timer is not None:
+            self._query_timeout_timer.cancel()
+            self._query_timeout_timer = None
+        if self._commit_verify_timer is not None:
+            self._commit_verify_timer.cancel()
+            self._commit_verify_timer = None
         _LOGGER.debug("%s: Received message: %s", self.name, root)
         # Discard unknown fields because `MergeFrom` treats them as repeated.
         root.DiscardUnknownFields()  # type: ignore
@@ -453,6 +502,18 @@ class Device:
         _LOGGER.debug("%s: Setting device as available.", self.name)
         self._available_fut.set_result(True)
 
+    def _handle_query_timeout(self) -> None:
+        """Abort the active transport when a query receives no response in time."""
+        self._query_timeout_timer = None
+        if self._transport is None:
+            return
+        _LOGGER.warning(
+            "%s: Timed out waiting %.1fs for response; aborting connection.",
+            self.name,
+            self._query_timeout_seconds,
+        )
+        self._transport.abort()
+
     def _query(self) -> None:
         self._query_timer = None
         # The first `_query` of a connection is scheduled with `call_soon` and can't
@@ -464,6 +525,10 @@ class Device:
         root.root2.query.property_query = aiobafi6_pb2.ALL  # pylint: disable=no-member
         _LOGGER.debug("%s: Sending query:\n%s", self.name, root)
         self._transport.write(wireutils.serialize(root))
+        if self._query_timeout_seconds > 0 and self._query_timeout_timer is None:
+            self._query_timeout_timer = self._loop.call_later(
+                self._query_timeout_seconds, self._handle_query_timeout
+            )
         if self._query_interval_seconds > 0:
             self._query_timer = self._loop.call_later(
                 self._query_interval_seconds, self._query
@@ -511,6 +576,7 @@ class Device:
         it was cancelled, that is propagated to the prior available future. Otherwise,
         the prior available future is never signalled."""
         _LOGGER.debug("%s: Stopping.", self.name)
+        self._cancel_active_timers()
         # Propagate run exception or cancellation to the available future, then reset it
         # to set the device as unavailable.
         assert self._run_fut
