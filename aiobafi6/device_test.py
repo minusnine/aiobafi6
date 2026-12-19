@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import socket
+import time
 import typing as t
 
 import pytest
@@ -508,6 +509,175 @@ async def test_commit_triggers_verification_query_and_recovers_dead_socket():
         assert conn_count >= 2
         assert dev.available is True
     finally:
+        run_fut.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run_fut
+        for writer in writers:
+            writer.close()
+        server.close()
+        await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_commit_while_disconnected_wakes_backoff_and_replays_within_ttl():
+    """Verify committing during reconnect backoff wakes connect early and replays recent commit."""
+    accept_connections = False
+    commit_received = asyncio.Event()
+    committed_speeds: list[int] = []
+    writers: list[asyncio.StreamWriter] = []
+
+    async def handle_client(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        writers.append(writer)
+        if not accept_connections:
+            writer.close()
+            await writer.wait_closed()
+            return
+        while True:
+            data = await reader.read(1024)
+            if not data:
+                break
+            for frame in _parse_frames(data):
+                if frame.root2.HasField("commit"):
+                    committed_speeds.append(frame.root2.commit.properties.speed)
+                    commit_received.set()
+                if frame.root2.HasField("query"):
+                    writer.write(_make_full_properties_frame(speed=4))
+                    await writer.drain()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    dev = Device(
+        Service(("127.0.0.1",), port),
+        query_interval_seconds=0,
+        delay_between_connects_seconds=30,
+        connect_timeout_seconds=1.0,
+    )
+    run_fut = dev.async_run()
+    try:
+        # Let initial attempts fail, then push _next_connect_ts far out to simulate long backoff.
+        await asyncio.sleep(0.1)
+        assert dev._connect_timer is not None
+        dev._connect_timer.cancel()
+        dev._connect_timer = None
+        dev._last_connect_attempt_ts = time.monotonic() - 5.0
+        dev._next_connect_ts = time.monotonic() + 25.0
+        dev._sched_connect_or_reset()
+
+        accept_connections = True
+        start = time.monotonic()
+        dev.speed = 4
+
+        await asyncio.wait_for(commit_received.wait(), timeout=2.0)
+        await asyncio.wait_for(dev.async_wait_available(), timeout=2.0)
+        assert time.monotonic() - start < 2.0
+        assert committed_speeds == [4]
+    finally:
+        run_fut.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run_fut
+        for writer in writers:
+            writer.close()
+        server.close()
+        await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_expired_pending_commit_is_not_replayed():
+    """Verify stale commits queued during a long outage expire safely instead of replaying later."""
+    committed_speeds: list[int] = []
+    queried_evt = asyncio.Event()
+    writers: list[asyncio.StreamWriter] = []
+
+    async def handle_client(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        writers.append(writer)
+        data = await reader.read(1024)
+        for frame in _parse_frames(data):
+            if frame.root2.HasField("commit"):
+                committed_speeds.append(frame.root2.commit.properties.speed)
+            if frame.root2.HasField("query"):
+                writer.write(_make_full_properties_frame(speed=1))
+                await writer.drain()
+                queried_evt.set()
+        try:
+            await reader.read(1024)
+        except asyncio.CancelledError:
+            pass
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    dev = Device(
+        Service(("127.0.0.1",), port),
+        query_interval_seconds=0,
+        delay_between_connects_seconds=0.1,
+    )
+    dev.speed = 6
+    dev._pending_commit_expires_ts = time.monotonic() - 1.0
+
+    run_fut = dev.async_run()
+    try:
+        await asyncio.wait_for(queried_evt.wait(), timeout=2.0)
+        await asyncio.wait_for(dev.async_wait_available(), timeout=2.0)
+        assert not committed_speeds
+    finally:
+        run_fut.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run_fut
+        for writer in writers:
+            writer.close()
+        server.close()
+        await server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_multi_ip_fallback_and_pending_wait_available():
+    """Verify failed connect rotates to next Service IP while preserving async_wait_available."""
+    attempted_hosts: list[str] = []
+    writers: list[asyncio.StreamWriter] = []
+
+    async def handle_client(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        writers.append(writer)
+        await reader.read(1024)
+        writer.write(_make_full_properties_frame(speed=7))
+        await writer.drain()
+        try:
+            await reader.read(1024)
+        except asyncio.CancelledError:
+            pass
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    dev = Device(
+        Service(("192.0.2.1", "127.0.0.1"), port),
+        query_interval_seconds=0,
+        delay_between_connects_seconds=0.05,
+    )
+    loop = asyncio.get_running_loop()
+    orig_create_conn = loop.create_connection
+
+    async def fake_create_connection(protocol_factory, host=None, port_arg=None, **kw):
+        attempted_hosts.append(host)
+        if host == "192.0.2.1":
+            raise OSError("unreachable")
+        return await orig_create_conn(protocol_factory, host, port_arg, **kw)
+
+    dev._loop = t.cast(asyncio.AbstractEventLoop, loop)
+    orig_attr = loop.create_connection
+    loop.create_connection = fake_create_connection  # type: ignore[method-assign]
+    run_fut = dev.async_run()
+    wait_task = asyncio.create_task(dev.async_wait_available())
+    try:
+        await asyncio.wait_for(wait_task, timeout=2.0)
+        assert attempted_hosts[:2] == ["192.0.2.1", "127.0.0.1"]
+        assert dev.available is True
+        assert dev.speed == 7
+    finally:
+        loop.create_connection = orig_attr  # type: ignore[method-assign]
         run_fut.cancel()
         with pytest.raises(asyncio.CancelledError):
             await run_fut

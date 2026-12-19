@@ -19,8 +19,11 @@ from google.protobuf.message import DecodeError, Message
 from . import wireutils
 from .const import (
     COMMIT_VERIFY_DELAY_SECONDS,
+    CONNECT_TIMEOUT_SECONDS,
     DELAY_BETWEEN_CONNECTS_SECONDS,
+    INITIAL_CONNECT_BACKOFF_SECONDS,
     OCCUPANCY_MIN_API_VERSION,
+    PENDING_COMMIT_TTL_SECONDS,
     QUERY_TIMEOUT_SECONDS,
     TCP_KEEPALIVE_COUNT,
     TCP_KEEPALIVE_IDLE_SECONDS,
@@ -157,6 +160,7 @@ class Device:
         delay_between_connects_seconds: float = DELAY_BETWEEN_CONNECTS_SECONDS,
         *,
         query_timeout_seconds: float = QUERY_TIMEOUT_SECONDS,
+        connect_timeout_seconds: t.Optional[float] = None,
     ):
         if len(service.ip_addresses) == 0 or service.port == 0:
             raise ValueError(
@@ -184,12 +188,28 @@ class Device:
         self._next_connect_ts: float = time.monotonic()
         self._connect_timer: t.Optional[asyncio.TimerHandle] = None
         self._connect_task: t.Optional[asyncio.Task] = None
+        self._connect_timeout_timer: t.Optional[asyncio.TimerHandle] = None
         self._delay_between_connects_seconds = delay_between_connects_seconds
+        if connect_timeout_seconds is not None:
+            self._connect_timeout_seconds = connect_timeout_seconds
+        elif delay_between_connects_seconds > 0:
+            self._connect_timeout_seconds = min(
+                CONNECT_TIMEOUT_SECONDS, delay_between_connects_seconds
+            )
+        else:
+            self._connect_timeout_seconds = CONNECT_TIMEOUT_SECONDS
+        self._connect_backoff_seconds: float = min(
+            INITIAL_CONNECT_BACKOFF_SECONDS, delay_between_connects_seconds
+        )
+        self._last_connect_attempt_ts: t.Optional[float] = None
+        self._ip_index: int = 0
         self._transport: t.Optional[asyncio.Transport] = None
         self._protocol: t.Optional[Protocol] = None
         self._query_timer: t.Optional[asyncio.TimerHandle] = None
         self._query_timeout_timer: t.Optional[asyncio.TimerHandle] = None
         self._commit_verify_timer: t.Optional[asyncio.TimerHandle] = None
+        self._pending_commit: t.Optional[aiobafi6_pb2.Properties] = None
+        self._pending_commit_expires_ts: float = 0.0
 
         # Availability.
         self._available_fut: asyncio.Future = self._loop.create_future()
@@ -311,12 +331,40 @@ class Device:
         Is it unknown if the firmware generally supports writing more than one property
         in one transaction.
         """
+        now = time.monotonic()
+        if self._pending_commit is None or now > self._pending_commit_expires_ts:
+            self._pending_commit = (
+                aiobafi6_pb2.Properties()  # pylint: disable=no-member
+            )
+        self._pending_commit.MergeFrom(prop)
+        self._pending_commit_expires_ts = now + PENDING_COMMIT_TTL_SECONDS
+
         if self._transport is None:
             _LOGGER.warning(
-                "%s: Dropping property commit because device is not connected: %s",
+                "%s: Device not connected; queuing commit briefly (%.1fs TTL): %s",
                 self.name,
+                PENDING_COMMIT_TTL_SECONDS,
                 prop,
             )
+            if (
+                self._connect_timer is not None
+                and self._run_fut is not None
+                and not self._run_fut.done()
+            ):
+                min_delay = min(
+                    INITIAL_CONNECT_BACKOFF_SECONDS,
+                    self._delay_between_connects_seconds,
+                )
+                earliest = (
+                    now
+                    if self._last_connect_attempt_ts is None
+                    else max(now, self._last_connect_attempt_ts + min_delay)
+                )
+                if earliest < self._next_connect_ts:
+                    self._connect_timer.cancel()
+                    self._connect_timer = None
+                    self._next_connect_ts = earliest
+                    self._sched_connect_or_reset()
             return
         self._write_commit(prop)
 
@@ -370,6 +418,7 @@ class Device:
         device is stopped (`_stop`)."""
         assert self._connect_timer is None
         assert self._connect_task is None
+        assert self._connect_timeout_timer is None
         assert self._query_timer is None
         assert self._query_timeout_timer is None
         assert self._commit_verify_timer is None
@@ -392,27 +441,43 @@ class Device:
 
     def _connect(self) -> None:
         self._connect_timer = None
-        self._next_connect_ts = time.monotonic() + self._delay_between_connects_seconds
+        now = time.monotonic()
+        self._last_connect_attempt_ts = now
+        delay = min(self._connect_backoff_seconds, self._delay_between_connects_seconds)
+        self._next_connect_ts = now + delay
+        self._connect_backoff_seconds = min(
+            max(delay * 2, INITIAL_CONNECT_BACKOFF_SECONDS),
+            self._delay_between_connects_seconds,
+        )
+        ip_addr = self._service.ip_addresses[
+            self._ip_index % len(self._service.ip_addresses)
+        ]
         _LOGGER.debug(
             "%s: Connecting to %s:%s.",
             self.name,
-            self._service.ip_addresses[0],
+            ip_addr,
             self._service.port,
         )
         connect_task = asyncio.create_task(
             self._loop.create_connection(
                 lambda: Protocol(self),
-                self._service.ip_addresses[0],
+                ip_addr,
                 self._service.port,
             )
         )
         connect_task.add_done_callback(self._finish_connect)
-        self._loop.call_later(self._delay_between_connects_seconds, connect_task.cancel)
+        if self._connect_timeout_seconds > 0:
+            self._connect_timeout_timer = self._loop.call_later(
+                self._connect_timeout_seconds, connect_task.cancel
+            )
         self._connect_task = connect_task
 
     def _finish_connect(self, task: asyncio.Task) -> None:
         assert self._connect_task is task
         self._connect_task = None
+        if self._connect_timeout_timer is not None:
+            self._connect_timeout_timer.cancel()
+            self._connect_timeout_timer = None
         try:
             transport, protocol = task.result()
             if self._run_fut is None or self._run_fut.done():
@@ -426,9 +491,16 @@ class Device:
             _configure_keepalive(transport)
             self._transport = transport
             self._protocol = protocol
+            if self._pending_commit is not None:
+                pending = self._pending_commit
+                expires_ts = self._pending_commit_expires_ts
+                self._pending_commit = None
+                if time.monotonic() <= expires_ts:
+                    self._write_commit(pending)
             self._loop.call_soon(self._query)
         except (OSError, asyncio.CancelledError) as err:
             _LOGGER.debug("%s: Connection failed: %s", self.name, err)
+            self._ip_index = (self._ip_index + 1) % len(self._service.ip_addresses)
             self._sched_connect_or_reset()
 
     def _handle_connection_lost(self, exc: t.Optional[Exception]) -> None:
@@ -457,6 +529,11 @@ class Device:
         if self._commit_verify_timer is not None:
             self._commit_verify_timer.cancel()
             self._commit_verify_timer = None
+        self._pending_commit = None
+        self._connect_backoff_seconds = min(
+            INITIAL_CONNECT_BACKOFF_SECONDS, self._delay_between_connects_seconds
+        )
+        self._next_connect_ts = time.monotonic()
         _LOGGER.debug("%s: Received message: %s", self.name, root)
         # Discard unknown fields because `MergeFrom` treats them as repeated.
         root.DiscardUnknownFields()  # type: ignore
@@ -558,6 +635,10 @@ class Device:
         assert self._run_fut is None
         _LOGGER.debug("%s: Starting.", self.name)
         self._run_fut = self._loop.create_future()
+        self._next_connect_ts = time.monotonic()
+        self._connect_backoff_seconds = min(
+            INITIAL_CONNECT_BACKOFF_SECONDS, self._delay_between_connects_seconds
+        )
 
         def stop_on_done(_: asyncio.Future):
             self._stop()
@@ -577,6 +658,10 @@ class Device:
         the prior available future is never signalled."""
         _LOGGER.debug("%s: Stopping.", self.name)
         self._cancel_active_timers()
+        self._pending_commit = None
+        if self._connect_timeout_timer is not None:
+            self._connect_timeout_timer.cancel()
+            self._connect_timeout_timer = None
         # Propagate run exception or cancellation to the available future, then reset it
         # to set the device as unavailable.
         assert self._run_fut
