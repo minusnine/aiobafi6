@@ -5,10 +5,13 @@
 from __future__ import annotations
 
 import asyncio
+import socket
 import typing as t
 
 import pytest
 
+from . import wireutils
+from .const import TCP_USER_TIMEOUT_MS
 from .device import Device
 from .discovery import PORT, Service
 from .exceptions import DeviceUUIDMismatchError
@@ -185,3 +188,70 @@ async def test_uuid_mismatch():
         await run_fut
     with pytest.raises(DeviceUUIDMismatchError):
         await avail_fut
+
+
+def _make_full_properties_frame(
+    uuid: str = "uuid-1",
+    speed: int = 2,
+    rpm: int = 100,
+) -> bytes:
+    root = aiobafi6_pb2.Root()  # pylint: disable=no-member
+    prop = root.root2.query_result.properties.add()
+    prop.name = "Main Bedroom Fan"
+    prop.model = "Haiku"
+    prop.firmware_version = "3.4.0"
+    prop.mac_address = "AA:BB:CC:DD:EE:FF"
+    prop.dns_sd_uuid = uuid
+    prop.capabilities.has_light = True
+    prop.ip_address = "127.0.0.1"
+    prop.speed = speed
+    prop.current_rpm = rpm
+    return wireutils.serialize(root)
+
+
+@pytest.mark.asyncio
+async def test_tcp_keepalive_configured_on_connect():
+    connected_evt = asyncio.Event()
+    writers: list[asyncio.StreamWriter] = []
+
+    async def handle_client(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        writers.append(writer)
+        await reader.read(1024)
+        writer.write(_make_full_properties_frame())
+        await writer.drain()
+        connected_evt.set()
+        try:
+            await reader.read(1024)
+        except asyncio.CancelledError:
+            pass
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    dev = Device(
+        Service(("127.0.0.1",), port),
+        query_interval_seconds=0,
+        delay_between_connects_seconds=1,
+    )
+    run_fut = dev.async_run()
+    try:
+        await asyncio.wait_for(dev.async_wait_available(), timeout=2.0)
+        await asyncio.wait_for(connected_evt.wait(), timeout=2.0)
+        assert dev._transport is not None
+        sock = dev._transport.get_extra_info("socket")
+        assert sock is not None
+        assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE) != 0
+        if hasattr(socket, "TCP_USER_TIMEOUT"):
+            assert (
+                sock.getsockopt(socket.IPPROTO_TCP, getattr(socket, "TCP_USER_TIMEOUT"))
+                == TCP_USER_TIMEOUT_MS
+            )
+    finally:
+        run_fut.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run_fut
+        for writer in writers:
+            writer.close()
+        server.close()
+        await server.wait_closed()

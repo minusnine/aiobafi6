@@ -2,12 +2,14 @@
 
 Provides functionality to query and control BAF i6 protocol devices.
 """
+
 from __future__ import annotations
 
 import asyncio
 import copy
 import inspect
 import logging
+import socket
 import time
 import typing as t
 
@@ -15,7 +17,14 @@ from google.protobuf import json_format
 from google.protobuf.message import Message
 
 from . import wireutils
-from .const import DELAY_BETWEEN_CONNECTS_SECONDS, OCCUPANCY_MIN_API_VERSION
+from .const import (
+    DELAY_BETWEEN_CONNECTS_SECONDS,
+    OCCUPANCY_MIN_API_VERSION,
+    TCP_KEEPALIVE_COUNT,
+    TCP_KEEPALIVE_IDLE_SECONDS,
+    TCP_KEEPALIVE_INTERVAL_SECONDS,
+    TCP_USER_TIMEOUT_MS,
+)
 from .discovery import Service
 from .exceptions import DeviceUUIDMismatchError
 from .proto import aiobafi6_pb2
@@ -59,6 +68,47 @@ def _clear_volatile_props(props: aiobafi6_pb2.Properties):
     """Clear volatile properties from `props`."""
     for field in VOLATILE_PROPERTIES:
         props.ClearField(field)
+
+
+def _configure_keepalive(transport: asyncio.Transport) -> None:
+    """Enable TCP keepalive and user timeout on a connected transport socket."""
+    sock = transport.get_extra_info("socket")
+    if sock is None:
+        return
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        if hasattr(socket, "TCP_KEEPIDLE"):
+            sock.setsockopt(
+                socket.IPPROTO_TCP,
+                socket.TCP_KEEPIDLE,
+                TCP_KEEPALIVE_IDLE_SECONDS,
+            )
+        elif hasattr(socket, "TCP_KEEPALIVE"):  # pragma: no cover - macOS
+            sock.setsockopt(
+                socket.IPPROTO_TCP,
+                getattr(socket, "TCP_KEEPALIVE"),
+                TCP_KEEPALIVE_IDLE_SECONDS,
+            )
+        if hasattr(socket, "TCP_KEEPINTVL"):
+            sock.setsockopt(
+                socket.IPPROTO_TCP,
+                socket.TCP_KEEPINTVL,
+                TCP_KEEPALIVE_INTERVAL_SECONDS,
+            )
+        if hasattr(socket, "TCP_KEEPCNT"):
+            sock.setsockopt(
+                socket.IPPROTO_TCP,
+                socket.TCP_KEEPCNT,
+                TCP_KEEPALIVE_COUNT,
+            )
+        if hasattr(socket, "TCP_USER_TIMEOUT"):
+            sock.setsockopt(
+                socket.IPPROTO_TCP,
+                getattr(socket, "TCP_USER_TIMEOUT"),
+                TCP_USER_TIMEOUT_MS,
+            )
+    except OSError as err:
+        _LOGGER.debug("Failed to configure TCP keepalive options: %s", err)
 
 
 class Device:
@@ -320,9 +370,15 @@ class Device:
         self._connect_task = None
         try:
             transport, protocol = task.result()
+            if self._run_fut is None or self._run_fut.done():
+                self._transport = transport
+                self._protocol = protocol
+                transport.close()
+                return
             _LOGGER.debug(
                 "%s: Connected to %s.", self.name, transport.get_extra_info("peername")
             )
+            _configure_keepalive(transport)
             self._transport = transport
             self._protocol = protocol
             self._loop.call_soon(self._query)
